@@ -15,7 +15,8 @@ import {
   acquireRunLock,
   ensureRunIndexes,
   getDailyUsage,
-  getProcessedKeys,
+  getProcessedWords,
+  getStoredWords,
   markStaleRuns,
   recordRunEvent,
   releaseRunLock,
@@ -35,8 +36,12 @@ function errorMessage(error) {
 }
 
 function retryDelay(attempt) {
-  const exponential = Math.min(30_000, 1_000 * 2 ** attempt);
+  const exponential = Math.min(60_000, 2_000 * 2 ** attempt);
   return Math.round(exponential * (0.75 + Math.random() * 0.5));
+}
+
+function errorCode(error) {
+  return error.status ?? error.code ?? error.kind ?? error.name ?? "UNKNOWN";
 }
 
 function sleep(milliseconds, signal) {
@@ -94,6 +99,8 @@ async function logRun(runtime, status, details = {}) {
       "retry",
       "batch_split",
       "batch_saved",
+      "word_failed",
+      "word_deferred",
     ]);
     writes.push(
       recordRunEvent(
@@ -163,10 +170,10 @@ function startLockHeartbeat(runtime, settings) {
   return heartbeat;
 }
 
-function countRemaining(pendingWords, offset, processedKeys) {
+function countRemaining(pendingWords, processedWords) {
   let count = 0;
-  for (let index = offset; index < pendingWords.length; index += 1) {
-    if (!processedKeys.has(pendingWords[index].key)) count += 1;
+  for (const item of pendingWords) {
+    if (!processedWords.has(item.key)) count += 1;
   }
   return count;
 }
@@ -175,12 +182,16 @@ async function handleQuotaExhausted(runtime, details) {
   const usage = await getDailyUsage(runtime.usage, runtime.date);
   runtime.dailyRequests = usage.requests;
   runtime.dailyWords = usage.words;
+  runtime.warnLog(
+    `[DEFERRED] Quota stop (code: ${details.code ?? "DAILY_LIMIT"}; reason: ${details.reason}; lastKey: ${details.lastKey}; pendingRemaining: ${details.pendingRemaining}; retryAfter: ${details.retryAfter === null || details.retryAfter === undefined ? "n/a" : `${details.retryAfter}ms`}; at: ${new Date().toISOString()})`
+  );
   await logRun(runtime, "quota_exhausted", {
     date: runtime.date,
     lastKey: details.lastKey,
     pendingRemaining: details.pendingRemaining,
     retryAfter: details.retryAfter ?? null,
     reason: details.reason,
+    errorCode: details.code ?? null,
     dailyRequests: runtime.dailyRequests,
     dailyWords: runtime.dailyWords,
   });
@@ -190,9 +201,9 @@ async function requestWithRetries(batch, runtime, settings, dependencies) {
   for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
     throwIfStopping(runtime);
 
-    if (runtime.lastRequestAt !== null) {
-      const elapsed = Date.now() - runtime.lastRequestAt;
-      const waitMs = Math.max(0, settings.batchDelayMs - elapsed);
+    if (runtime.lastRequestCompletedAt !== null) {
+      const elapsed = Date.now() - runtime.lastRequestCompletedAt;
+      const waitMs = Math.max(0, settings.requestDelayMs - elapsed);
       if (waitMs) {
         await dependencies.sleep(waitMs, runtime.abortController.signal);
       }
@@ -204,12 +215,13 @@ async function requestWithRetries(batch, runtime, settings, dependencies) {
       settings.dailyRequestLimit
     );
     if (!reserved) {
-      const error = new QuotaExhaustedError("Daily request cap reached.");
+      const error = new QuotaExhaustedError("Daily request cap reached.", {
+        code: "DAILY_REQUEST_LIMIT",
+      });
       error.lastKey = batch[0]?.key;
       throw error;
     }
     runtime.dailyRequests += 1;
-    runtime.lastRequestAt = Date.now();
 
     try {
       const rows = await dependencies.geminiCall(
@@ -218,9 +230,25 @@ async function requestWithRetries(batch, runtime, settings, dependencies) {
           signal: runtime.abortController.signal,
         }
       );
-      return validateGeminiRows(rows);
+      runtime.lastRequestCompletedAt = Date.now();
+      const validatedRows = validateGeminiRows(rows);
+      const requestedWords = new Set(batch.map((item) => item.key));
+      const returnedWords = new Set();
+      for (const [word] of validatedRows) {
+        const normalizedWord = normalizeKey(word);
+        if (
+          !requestedWords.has(normalizedWord) ||
+          returnedWords.has(normalizedWord)
+        ) {
+          throw new InvalidGeminiResponseError(
+            "Gemini returned an unknown or duplicate input word."
+          );
+        }
+        returnedWords.add(normalizedWord);
+      }
+      return validatedRows;
     } catch (error) {
-      if (error instanceof QuotaExhaustedError) throw error;
+      runtime.lastRequestCompletedAt = Date.now();
       if (
         runtime.shutdown ||
         error.name === "AbortError" &&
@@ -230,76 +258,141 @@ async function requestWithRetries(batch, runtime, settings, dependencies) {
       }
 
       const retryable =
+        (error instanceof QuotaExhaustedError &&
+          error.code !== "DAILY_REQUEST_LIMIT") ||
         error instanceof InvalidGeminiResponseError ||
         error instanceof TransientGeminiError ||
         error.name === "TypeError";
       if (!retryable || attempt === settings.maxRetries) throw error;
 
       const waitMs = error.retryAfter ?? retryDelay(attempt);
+      const code = errorCode(error);
+      const reason = errorMessage(error);
+      const pacingRemaining = Math.max(
+        0,
+        settings.requestDelayMs -
+          (Date.now() - runtime.lastRequestCompletedAt)
+      );
+      const totalWaitMs = Math.max(waitMs, pacingRemaining);
+      const retryLine =
+        `[RETRY] Gemini attempt ${attempt + 1}/${settings.maxRetries} ` +
+        `failed (code: ${code}; reason: ${reason}); retrying in ${totalWaitMs}ms ` +
+        `at ${new Date().toISOString()}`;
+      runtime.warnLog(retryLine);
       await logRun(runtime, "retry", {
-        attempt: attempt + 1,
+        retryAttempt: attempt + 1,
+        maxRetries: settings.maxRetries,
         batchSize: batch.length,
-        error: errorMessage(error),
-        waitMs,
+        errorCode: code,
+        error: reason,
+        backoffMs: waitMs,
+        waitMs: totalWaitMs,
       });
-      await dependencies.sleep(waitMs, runtime.abortController.signal);
+      await dependencies.sleep(totalWaitMs, runtime.abortController.signal);
     }
   }
   throw new Error("Gemini retry loop ended unexpectedly.");
 }
 
 async function saveResponse(batch, rows, runtime) {
-  const batchKeys = new Set(batch.map((item) => item.key));
-  const validByKey = new Map();
+  const batchByNormalizedWord = new Map(
+    batch.map((item) => [item.key, item])
+  );
+  const validByNormalizedWord = new Map();
   for (const row of rows) {
     if (!Array.isArray(row) || typeof row[0] !== "string") {
       throw new InvalidGeminiResponseError(
         "Gemini response contains a row with an invalid schema."
       );
     }
-    const word = row[0].trim();
-    const key = normalizeKey(word);
-    if (batchKeys.has(key) && !validByKey.has(key)) {
-      validByKey.set(key, row);
-    }
-  }
-
-  const docs = [];
-  for (const item of batch) {
-    const row = validByKey.get(item.key);
-    if (row) {
-      docs.push(
-        buildDoc(row[0].trim(), {
-          valid_en: true,
-          pos: row[1],
-          level: row[2],
-          profanity_score: row[3],
-        })
+    const normalizedWord = normalizeKey(row[0]);
+    if (!batchByNormalizedWord.has(normalizedWord)) {
+      throw new InvalidGeminiResponseError(
+        "Gemini returned a word that was not in the request."
       );
-    } else {
-      docs.push(buildDoc(item.word, { valid_en: false }));
     }
+    if (validByNormalizedWord.has(normalizedWord)) {
+      throw new InvalidGeminiResponseError(
+        "Gemini returned the same input word more than once."
+      );
+    }
+    validByNormalizedWord.set(normalizedWord, row);
   }
 
+  const docs = [...validByNormalizedWord.entries()].map(
+    ([normalizedWord, row]) =>
+      buildDoc(batchByNormalizedWord.get(normalizedWord).word, {
+        pos: row[1],
+        level: row[2],
+        profanityScore: row[3],
+      })
+  );
+
+  let counts;
   try {
-    const counts = await upsertDocs(runtime.words, docs);
-    for (const doc of docs) runtime.processedKeys.add(doc.key);
-    await logRun(runtime, "batch_saved", {
-      batchSize: batch.length,
-      valid: validByKey.size,
-      rejected: batch.length - validByKey.size,
-      ...counts,
-    });
+    counts = await upsertDocs(runtime.words, docs);
   } catch (error) {
+    try {
+      const persistedWords = await getStoredWords(
+        runtime.words,
+        docs.map((doc) => doc.word)
+      );
+      for (const doc of docs) {
+        if (persistedWords.has(normalizeKey(doc.word))) {
+          logSavedWord(runtime, doc, error.writeCounts);
+        }
+      }
+      error.failedBatch = docs
+        .filter((doc) => !persistedWords.has(normalizeKey(doc.word)))
+        .map((doc) =>
+          batchByNormalizedWord.get(normalizeKey(doc.word))
+        );
+    } catch (readError) {
+      error.reconciliationError = errorMessage(readError);
+      error.failedBatch ??= [...batchByNormalizedWord.values()].filter(
+        (item) => validByNormalizedWord.has(item.key)
+      );
+    }
     if (error.writeCounts) {
       await logRun(runtime, "partial_error", {
+        errorCode: errorCode(error),
         error: errorMessage(error),
+        reconciliationError: error.reconciliationError ?? null,
         batchSize: batch.length,
         ...error.writeCounts,
       });
     }
     throw error;
   }
+  runtime.lastDbWriteSucceeded = true;
+
+  for (const doc of docs) {
+    logSavedWord(runtime, doc, counts);
+  }
+  const omittedCount = batch.length - docs.length;
+  if (omittedCount > 0) {
+    runtime.infoLog(
+      `[SKIP] Gemini omitted ${omittedCount} invalid or non-English input word(s); nothing was stored for them.`
+    );
+  }
+  await logRun(runtime, "batch_saved", {
+    sent: batch.length,
+    returned: docs.length,
+    omitted: omittedCount,
+    ...counts,
+  });
+}
+
+function logSavedWord(runtime, doc, counts) {
+  runtime.processedWords.add(normalizeKey(doc.word));
+  runtime.infoLog(
+    `[OK] Saved to MongoDB: ${JSON.stringify(doc.word)} ` +
+      `(status: enriched; total: ${runtime.processedWords.size}; ` +
+      `upserted: ${counts?.upsertedCount ?? "unknown"}; ` +
+      `modified: ${counts?.modifiedCount ?? "unknown"}; ` +
+      `matched: ${counts?.matchedCount ?? "unknown"}; ` +
+      `at: ${new Date().toISOString()})`
+  );
 }
 
 async function processBatch(batch, runtime, settings, dependencies) {
@@ -309,6 +402,7 @@ async function processBatch(batch, runtime, settings, dependencies) {
   } catch (error) {
     if (error instanceof QuotaExhaustedError) {
       error.lastKey ??= batch[0]?.key;
+      error.failedBatch ??= batch;
       throw error;
     }
     if (
@@ -325,9 +419,37 @@ async function processBatch(batch, runtime, settings, dependencies) {
       await processBatch(batch.slice(midpoint), runtime, settings, dependencies);
       return;
     }
+    error.failedBatch ??= batch;
     throw error;
   }
-  await saveResponse(batch, rows, runtime);
+  try {
+    await saveResponse(batch, rows, runtime);
+  } catch (error) {
+    if (!runtime.lastDbWriteSucceeded) error.failedBatch ??= batch;
+    throw error;
+  } finally {
+    runtime.lastDbWriteSucceeded = false;
+  }
+}
+
+async function reportWordIssues(runtime, batch, error, status) {
+  const code = errorCode(error);
+  const reason = errorMessage(error);
+  const timestamp = new Date().toISOString();
+  for (const item of batch) {
+    const level = status === "word_deferred" ? "warnLog" : "errorLog";
+    runtime[level](
+      `[${status === "word_deferred" ? "DEFERRED" : "FAILED"}] Word ${JSON.stringify(item.word)} ` +
+        `(code: ${code}; error: ${reason}; at: ${timestamp})`
+    );
+    await logRun(runtime, status, {
+      word: item.word,
+      errorCode: code,
+      error: reason,
+      timestamp,
+      retryAfter: error.retryAfter ?? null,
+    });
+  }
 }
 
 function normalizedPending(words, processedKeys) {
@@ -352,6 +474,8 @@ export async function runCooker({
   currentDate = () => new Date(),
   localLog = appendLog,
   errorLog = (...values) => console.error(...values),
+  infoLog = (...values) => console.log(...values),
+  warnLog = (...values) => console.warn(...values),
 } = {}) {
   if (!settings.geminiApiKey) throw new Error("GEMINI_API_KEY missing in .env");
   if (!settings.mongoUri) throw new Error("MONGODB_URI missing in .env");
@@ -367,11 +491,13 @@ export async function runCooker({
     date: currentDate().toISOString().slice(0, 10),
     dailyRequests: 0,
     dailyWords: 0,
-    lastRequestAt: null,
+    lastRequestCompletedAt: null,
     runId: randomUUID(),
     shutdown: requestedShutdown,
     localLog,
     errorLog,
+    infoLog,
+    warnLog,
   };
   requestedShutdown = null;
   activeRuntime = runtime;
@@ -416,8 +542,8 @@ export async function runCooker({
     }
     heartbeat = startLockHeartbeat(runtime, settings);
 
-    runtime.processedKeys = await getProcessedKeys(runtime.words);
-    const pending = normalizedPending(words, runtime.processedKeys);
+    runtime.processedWords = await getProcessedWords(runtime.words);
+    const pending = normalizedPending(words, runtime.processedWords);
     runtime.pending = pending;
     const usage = await getDailyUsage(runtime.usage, runtime.date);
     runtime.dailyRequests = usage.requests;
@@ -425,7 +551,7 @@ export async function runCooker({
 
     await logRun(runtime, "started", {
       totalInput: words.length,
-      alreadyInMongo: runtime.processedKeys.size,
+      alreadyInMongo: runtime.processedWords.size,
       pending: pending.length,
       dailyRequests: runtime.dailyRequests,
       dailyWords: runtime.dailyWords,
@@ -444,12 +570,9 @@ export async function runCooker({
       ) {
         await handleQuotaExhausted(runtime, {
           lastKey: pending[offset].key,
-          pendingRemaining: countRemaining(
-            pending,
-            offset,
-            runtime.processedKeys
-          ),
+          pendingRemaining: countRemaining(pending, runtime.processedWords),
           retryAfter: null,
+          code: "DAILY_LIMIT",
           reason:
             runtime.dailyRequests >= settings.dailyRequestLimit
               ? "DAILY_REQUEST_LIMIT_REACHED"
@@ -474,12 +597,9 @@ export async function runCooker({
       if (!reservedWords) {
         await handleQuotaExhausted(runtime, {
           lastKey: batch[0].key,
-          pendingRemaining: countRemaining(
-            pending,
-            offset,
-            runtime.processedKeys
-          ),
+          pendingRemaining: countRemaining(pending, runtime.processedWords),
           retryAfter: null,
+          code: "DAILY_WORD_LIMIT",
           reason: "DAILY_WORD_LIMIT_REACHED",
         });
         finalStatus = "quota_exhausted";
@@ -488,6 +608,7 @@ export async function runCooker({
       throwIfStopping(runtime);
       runtime.dailyWords += batch.length;
       runtime.activeBatchOffset = offset;
+      runtime.activeBatch = batch;
       runtime.abortController = new AbortController();
 
       try {
@@ -497,14 +618,17 @@ export async function runCooker({
         });
       } catch (error) {
         if (error instanceof QuotaExhaustedError) {
+          await reportWordIssues(
+            runtime,
+            error.failedBatch ?? batch,
+            error,
+            "word_deferred"
+          );
           await handleQuotaExhausted(runtime, {
             lastKey: error.lastKey || batch[0].key,
-            pendingRemaining: countRemaining(
-              pending,
-              offset,
-              runtime.processedKeys
-            ),
+            pendingRemaining: countRemaining(pending, runtime.processedWords),
             retryAfter: error.retryAfter,
+            code: errorCode(error),
             reason: error.message,
           });
           finalStatus = "quota_exhausted";
@@ -513,6 +637,7 @@ export async function runCooker({
         throw error;
       } finally {
         runtime.abortController = null;
+        runtime.activeBatch = null;
       }
 
       throwIfStopping(runtime);
@@ -521,7 +646,7 @@ export async function runCooker({
 
     finalStatus = "completed";
     await logRun(runtime, finalStatus, {
-      pendingRemaining: 0,
+      pendingRemaining: countRemaining(pending, runtime.processedWords),
       dailyRequests: runtime.dailyRequests,
       dailyWords: runtime.dailyWords,
     });
@@ -529,6 +654,23 @@ export async function runCooker({
   } catch (error) {
     if (runtime.shutdown) {
       finalStatus = runtime.shutdown.status;
+      const deferredWords =
+        runtime.activeBatch?.filter(
+          (item) => !runtime.processedWords?.has(item.key)
+        ) ?? [];
+      if (deferredWords.length) {
+        await reportWordIssues(
+          runtime,
+          deferredWords,
+          {
+            code: "INTERRUPTED",
+            message: runtime.shutdown.message,
+          },
+          "word_deferred"
+        ).catch((logError) => {
+          runtime.errorLog("Could not persist interrupted-word details:", logError);
+        });
+      }
       await logRun(runtime, finalStatus, {
         error: runtime.shutdown.message,
         lastKey: runtime.activeBatchOffset === undefined
@@ -546,6 +688,16 @@ export async function runCooker({
     }
 
     finalStatus = "partial_error";
+    if (error.failedBatch?.length) {
+      await reportWordIssues(
+        runtime,
+        error.failedBatch,
+        error,
+        "word_failed"
+      ).catch((logError) => {
+        runtime.errorLog("Could not persist failed-word details:", logError);
+      });
+    }
     await logRun(runtime, finalStatus, { error: errorMessage(error) }).catch(
       (logError) => {
         runtime.errorLog("Could not persist run failure:", logError);

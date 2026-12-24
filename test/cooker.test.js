@@ -4,8 +4,10 @@ import { requestCookerShutdown, runCooker } from "../cooker.mjs";
 import {
   InvalidGeminiResponseError,
   QuotaExhaustedError,
+  TransientGeminiError,
 } from "../src/gemini.js";
 import { acquireRunLock } from "../src/mongo-store.js";
+import { normalizeKey } from "../src/word-utils.js";
 
 class FakeCollection {
   constructor() {
@@ -18,9 +20,20 @@ class FakeCollection {
     this.documents.set(document._id, structuredClone(document));
   }
 
-  find() {
-    const documents = [...this.documents.values()];
+  find(filter = {}) {
+    let documents = [...this.documents.values()];
+    const requestedWords = filter.word?.$in;
+    if (requestedWords) {
+      documents = documents.filter((document) =>
+        requestedWords.some(
+          (word) => normalizeKey(word) === normalizeKey(document.word)
+        )
+      );
+    }
     return {
+      async toArray() {
+        return documents;
+      },
       async *[Symbol.asyncIterator]() {
         yield* documents;
       },
@@ -89,14 +102,17 @@ class FakeCollection {
     let matchedCount = 0;
     for (const operation of operations) {
       const { filter, update } = operation.updateOne;
-      const key = filter.key;
-      const existing = this.documents.get(key);
+      const key = normalizeKey(filter.word);
+      const existing = [...this.documents.values()].find(
+        (document) => normalizeKey(document.word) === key
+      );
       if (existing) {
         Object.assign(existing, update.$set);
         modifiedCount += 1;
         matchedCount += 1;
       } else {
         this.documents.set(key, {
+          _id: `generated-${this.documents.size + 1}`,
           ...update.$set,
           ...update.$setOnInsert,
         });
@@ -136,8 +152,9 @@ const settings = {
   mongoUri: "mongodb://test",
   mongoDb: "test",
   mongoCollection: "words",
-  batchSize: 40,
-  batchDelayMs: 0,
+  batchSize: 5,
+  requestDelayMs: 0,
+  maxConcurrency: 1,
   maxRetries: 0,
   dailyRequestLimit: 20,
   dailyWordLimit: 100,
@@ -151,6 +168,8 @@ function dependencies(client, overrides = {}) {
     clientFactory: () => client,
     localLog: async () => {},
     errorLog: () => {},
+    infoLog: () => {},
+    warnLog: () => {},
     sleep: async () => {},
     ...overrides,
   };
@@ -159,9 +178,11 @@ function dependencies(client, overrides = {}) {
 test("429 leaves words pending in MongoDB and a later day resumes them", async () => {
   const client = new FakeMongoClient();
   const words = client.db().collection("words");
+  const deferredLines = [];
   words.documents.set("already-done", {
-    key: "already-done",
-    word: { en: "Already-done" },
+    _id: "already-done",
+    word: "Already-done",
+    metadata: { pos: ["noun"], level: 1, profanityScore: 0 },
   });
 
   const first = await runCooker(
@@ -171,8 +192,11 @@ test("429 leaves words pending in MongoDB and a later day resumes them", async (
       geminiCall: async () => {
         throw new QuotaExhaustedError("RESOURCE_EXHAUSTED", {
           retryAfter: 5000,
+          status: 429,
+          code: 429,
         });
       },
+      warnLog: (line) => deferredLines.push(line),
     })
   );
   assert.equal(first.status, "quota_exhausted");
@@ -186,8 +210,11 @@ test("429 leaves words pending in MongoDB and a later day resumes them", async (
   assert.equal(quotaEvent.lastKey, "alpha");
   assert.equal(quotaEvent.pendingRemaining, 2);
   assert.equal(quotaEvent.retryAfter, 5000);
+  assert.ok(deferredLines.some((line) => line.includes('Word "alpha"')));
+  assert.ok(deferredLines.some((line) => line.includes("code: 429")));
 
   const requested = [];
+  const savedLines = [];
   const second = await runCooker(
     dependencies(client, {
       inputWords: ["Already-done", "alpha", "beta"],
@@ -196,11 +223,15 @@ test("429 leaves words pending in MongoDB and a later day resumes them", async (
         requested.push(batch);
         return batch.map((word) => [word, ["noun"], 1, 0]);
       },
+      infoLog: (line) => savedLines.push(line),
     })
   );
   assert.equal(second.status, "completed");
   assert.deepEqual(requested, [["alpha", "beta"]]);
   assert.equal(words.documents.size, 3);
+  assert.equal(savedLines.length, 2);
+  assert.ok(savedLines[0].includes("[OK] Saved to MongoDB:"));
+  assert.ok(savedLines[0].includes("total: 2"));
   assert.equal(client.closed, true);
 });
 
@@ -230,6 +261,125 @@ test("retries malformed JSON and bisects oversized batches", async () => {
   assert.equal(client.db().collection("words").documents.size, 12);
 });
 
+test("503 retries with exponential jitter and logs every attempt", async () => {
+  const client = new FakeMongoClient();
+  const delays = [];
+  const retryLines = [];
+  const savedLines = [];
+  let attempts = 0;
+  const result = await runCooker(
+    dependencies(client, {
+      settings: {
+        ...settings,
+        batchSize: 1,
+        requestDelayMs: 0,
+        maxRetries: 4,
+      },
+      inputWords: ["overloaded"],
+      sleep: async (milliseconds) => delays.push(milliseconds),
+      warnLog: (line) => retryLines.push(line),
+      infoLog: (line) => savedLines.push(line),
+      geminiCall: async (batch) => {
+        attempts += 1;
+        if (attempts <= 4) {
+          throw new TransientGeminiError("Gemini HTTP 503: overloaded", {
+            status: 503,
+            code: 503,
+          });
+        }
+        return [[batch[0], ["noun"], 1, 0]];
+      },
+    })
+  );
+
+  assert.equal(result.status, "completed");
+  assert.equal(attempts, 5);
+  assert.equal(delays.length, 4);
+  const expectedRanges = [
+    [1500, 2500],
+    [3000, 5000],
+    [6000, 10000],
+    [12000, 20000],
+  ];
+  delays.forEach((delay, index) => {
+    assert.ok(delay >= expectedRanges[index][0]);
+    assert.ok(delay <= expectedRanges[index][1]);
+  });
+  assert.equal(retryLines.length, 4);
+  assert.ok(retryLines.every((line) => line.includes("code: 503")));
+  assert.ok(retryLines[0].includes("attempt 1/4"));
+  assert.equal(savedLines.length, 1);
+});
+
+test("sends one request at a time with a delay after request completion", async () => {
+  const client = new FakeMongoClient();
+  const sleeps = [];
+  let activeRequests = 0;
+  let peakRequests = 0;
+  const result = await runCooker(
+    dependencies(client, {
+      settings: {
+        ...settings,
+        batchSize: 1,
+        requestDelayMs: 1750,
+      },
+      inputWords: ["first", "second"],
+      sleep: async (milliseconds) => sleeps.push(milliseconds),
+      geminiCall: async ([word]) => {
+        activeRequests += 1;
+        peakRequests = Math.max(peakRequests, activeRequests);
+        activeRequests -= 1;
+        return [[word, ["noun"], 1, 0]];
+      },
+    })
+  );
+
+  assert.equal(result.status, "completed");
+  assert.equal(peakRequests, 1);
+  assert.equal(sleeps.length, 1);
+  assert.ok(sleeps[0] >= 1700);
+});
+
+test("partial MongoDB writes log confirmed and failed words separately", async () => {
+  const client = new FakeMongoClient();
+  const words = client.db().collection("words");
+  words.bulkWrite = async (operations) => {
+    const first = operations[0].updateOne;
+    words.documents.set(normalizeKey(first.filter.word), {
+      _id: "generated-partial",
+      ...first.update.$set,
+      ...first.update.$setOnInsert,
+    });
+    const error = new Error("simulated write failure");
+    error.code = 64;
+    error.result = {
+      upsertedCount: 1,
+      modifiedCount: 0,
+      matchedCount: 0,
+    };
+    throw error;
+  };
+
+  const savedLines = [];
+  const failedLines = [];
+  const result = await runCooker(
+    dependencies(client, {
+      inputWords: ["persisted", "not-persisted"],
+      geminiCall: async (batch) =>
+        batch.map((word) => [word, ["noun"], 1, 0]),
+      infoLog: (line) => savedLines.push(line),
+      errorLog: (...values) => failedLines.push(values.map(String).join(" ")),
+    })
+  );
+
+  assert.equal(result.status, "partial_error");
+  assert.equal(words.documents.size, 1);
+  assert.equal(savedLines.length, 1);
+  assert.ok(savedLines[0].includes('"persisted"'));
+  assert.ok(failedLines.some((line) => line.includes('"not-persisted"')));
+  assert.ok(failedLines.some((line) => line.includes("simulated write failure")));
+});
+
 test("failed small batch is not diffed into rejected MongoDB words", async () => {
   const client = new FakeMongoClient();
   const result = await runCooker(
@@ -242,6 +392,80 @@ test("failed small batch is not diffed into rejected MongoDB words", async () =>
   );
   assert.equal(result.status, "partial_error");
   assert.equal(client.db().collection("words").documents.size, 0);
+});
+
+test("stores only returned words with the exact keyless schema and source spelling", async () => {
+  const client = new FakeMongoClient();
+  const result = await runCooker(
+    dependencies(client, {
+      inputWords: ["Apple", "not-a-word"],
+      geminiCall: async () => [["apple", ["noun"], 1, 0.5]],
+    })
+  );
+
+  const documents = [
+    ...client.db().collection("words").documents.values(),
+  ];
+  assert.equal(result.status, "completed");
+  assert.equal(documents.length, 1);
+  assert.deepEqual(Object.keys(documents[0]).sort(), [
+    "_id",
+    "createdAt",
+    "metadata",
+    "updatedAt",
+    "word",
+  ]);
+  assert.equal(documents[0].word, "Apple");
+  assert.deepEqual(documents[0].metadata, {
+    pos: ["noun"],
+    level: 1,
+    profanityScore: 0.5,
+  });
+  assert.ok(documents[0]._id);
+  assert.ok(documents[0].createdAt);
+  assert.ok(documents[0].updatedAt);
+});
+
+test("does not store any inputs omitted by a valid Gemini response", async () => {
+  const client = new FakeMongoClient();
+  const result = await runCooker(
+    dependencies(client, {
+      inputWords: ["not-a-word"],
+      geminiCall: async () => [],
+    })
+  );
+
+  assert.equal(result.status, "completed");
+  assert.equal(client.db().collection("words").documents.size, 0);
+});
+
+test("retries 429 with backoff before saving a successful response", async () => {
+  const client = new FakeMongoClient();
+  const delays = [];
+  let attempts = 0;
+  const result = await runCooker(
+    dependencies(client, {
+      settings: { ...settings, batchSize: 1, maxRetries: 1 },
+      inputWords: ["retry-me"],
+      sleep: async (milliseconds) => delays.push(milliseconds),
+      geminiCall: async ([word]) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new QuotaExhaustedError("RESOURCE_EXHAUSTED", {
+            status: 429,
+            code: 429,
+          });
+        }
+        return [[word, ["noun"], 1, 0]];
+      },
+    })
+  );
+
+  assert.equal(result.status, "completed");
+  assert.equal(attempts, 2);
+  assert.equal(delays.length, 1);
+  assert.ok(delays[0] >= 1500 && delays[0] <= 2500);
+  assert.equal(client.db().collection("words").documents.size, 1);
 });
 
 test("signal shutdown flushes run status and closes MongoDB", async () => {

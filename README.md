@@ -1,56 +1,66 @@
 # Word Cooker
 
-Word Cooker classifies an input list of English words with Gemini and upserts
-the results into MongoDB. MongoDB is the source of truth for progress: a
-restarted run queries stored `key` values and sends only words that are still
-missing.
+Word Cooker classifies source words with Gemini and stores valid results in MongoDB. MongoDB is the resume source: on startup the worker reads existing `word` values and sends only input words that are not already stored.
 
-## System report
+## Data model
 
-| Area | Behavior |
-| --- | --- |
-| Input | JSON array of strings. Uses `data/words.json`; if that file is absent, falls back to this workspace's `row-data/words.json`. `INPUT_FILE` can select another path. |
-| Word identity | `key` is the trimmed, lowercase English word. A unique MongoDB index prevents duplicate keys. |
-| Word records | Each upsert stores `key`, translations (`en`, `bn`, `hi`, `zh`, `th`, `ne`, `ur`), classification metadata, `createdAt`, and `updatedAt`. |
-| Gemini requests | Compact JSON-array responses are schema-checked. Requests have a timeout, configurable pacing, retries with exponential backoff and jitter, and batch bisection for repeatedly invalid responses. |
-| Quotas | UTC-day request and input-word counters are reserved in `cooker_daily_usage`. A Gemini quota response or a configured cap records `quota_exhausted`; the failed/unprocessed words are not marked rejected. |
-| Run reporting | `cooker_runs` stores each run's current status and its latest 100 events. `logs/cooker.log` mirrors run events locally. |
-| Overlap/crash handling | A MongoDB lease lock prevents overlapping runs. Heartbeats renew it; an expired lease can be acquired by a later run. MongoDB records already saved remain the resume checkpoint. |
-| Shutdown | `SIGINT` and `SIGTERM` attempt to log `interrupted`, abort the active request, release the lock, and close MongoDB. Fatal process errors attempt to record `partial_error`. `SIGKILL` cannot be trapped; lease expiry and MongoDB-driven resume provide recovery. |
+Word documents in the configured collection contain only:
 
-Run statuses are `running`, `completed`, `quota_exhausted`, `partial_error`, and
-`interrupted`. A quota stop exits with code `0`; partial errors exit with code
-`1`; `SIGINT` and `SIGTERM` use codes `130` and `143`.
+```javascript
+{
+  _id, // MongoDB-generated
+  word: "apple", // original input spelling; never replaced with Gemini text
+  metadata: {
+    pos: ["noun"],
+    level: 1,
+    profanityScore: 0
+  },
+  createdAt: Date,
+  updatedAt: Date
+}
+```
 
-Daily counters use the UTC date. Requests include retries. Words are counted
-when a batch is reserved, before its Gemini request, so failed attempts still
-consume the configured word safety cap for that day.
+There is no persisted `key` field. A case-insensitive unique index on `word` prevents duplicates; normalized words are used in memory only. The default target collection is `words_v2`, leaving the legacy `words` collection untouched. If `MONGODB_COLLECTION` is explicitly set to an existing collection, the worker does not migrate or remove its old documents; use `words_v2` for isolated new-schema data.
 
-## Requirements
+The Gemini request's user content is only the JSON input array, such as `["apple","book"]`. Classification instructions are sent separately as the system instruction. The expected response is a JSON array of rows in this shape:
 
-- Node.js `20.19.0` or newer (required by the MongoDB Node.js driver).
-- A Gemini API key.
-- A MongoDB deployment and a URI with permission to create indexes, read/write
-  the configured collections, and use the `cooker_runs`, `cooker_daily_usage`,
-  and `cooker_locks` collections in the configured database.
+```json
+[["apple", ["noun"], 1, 0]]
+```
 
-## Configure
+Each row must be `[word, string[] POS, integer level 0–5, number profanity score 0–5]`. Responses are validated before any database write. Words omitted by Gemini are not stored at all (there are no rejected/default documents) and will be offered again on a later run unless they are removed from the input. Gemini's spelling is used only to match the source input; the saved `word` always comes from the input file.
 
-Create or update `.env` in the project root. Keep real credentials out of
-source control; do not paste them into reports or logs.
+## Runtime and recovery
+
+* Requests are sequential (`MAX_CONCURRENCY=1`), with a default batch of five words and an eight-second minimum interval between request starts.
+* 429/`RESOURCE_EXHAUSTED`, transient network errors, 5xx responses, and invalid/truncated JSON are retried with exponential backoff and jitter. Persistently invalid responses for batches larger than 10 are bisected.
+* Daily request and word safety caps are configurable; they are application limits, not claims about provider quotas. A quota stop records `quota_exhausted` and exits with code 0 without writing failed batch words.
+* `cooker_runs` stores run statuses and recent events; `cooker_daily_usage` stores UTC-day usage; `cooker_locks` prevents overlapping workers and allows stale leases to expire. `logs/cooker.log` mirrors runtime events.
+* `SIGINT`/`SIGTERM` attempt to persist shutdown status and close MongoDB. `SIGKILL` cannot be trapped; the next invocation reclaims an expired lock and resumes from words already confirmed in MongoDB.
+
+The word records are the source of truth for resume. The local log and run events provide diagnostics, not a local progress offset.
+
+## Requirements and configuration
+
+* Node.js 20.19.0 or newer.
+* A Gemini API key and a MongoDB URI with read/write/index permissions.
+* `data/words.json` (a non-empty JSON string array). If missing, the worker falls back to `row-data/words.json`; `INPUT_FILE` can select another path.
+
+Create `.env` in the project root:
 
 ```dotenv
 GEMINI_API_KEY=replace_with_your_gemini_api_key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=Gemini 4 Hydrogen
 
 MONGODB_URI=mongodb+srv://user:password@cluster.example.mongodb.net/?retryWrites=true&w=majority
 MONGODB_DB=word_cooker
-MONGODB_COLLECTION=words
+MONGODB_COLLECTION=words_v2
 
 INPUT_FILE=data/words.json
-BATCH_SIZE=40
-BATCH_DELAY_MS=2000
-MAX_RETRIES=3
+BATCH_SIZE=5
+REQUEST_DELAY_MS=8000
+MAX_CONCURRENCY=1
+MAX_RETRIES=4
 REQUEST_TIMEOUT_MS=90000
 DAILY_REQUEST_LIMIT=1000
 DAILY_WORD_LIMIT=20000
@@ -58,88 +68,88 @@ LOCK_LEASE_MS=900000
 LOCK_HEARTBEAT_MS=60000
 ```
 
-The numeric settings are tunable. Defaults are shown above; `BATCH_SIZE` must
-be between 1 and 299 (40 is the default). The daily caps are application safety
-limits, not claims about a provider's quota. The heartbeat interval must be
-shorter than the lock lease. `data/words.json` must contain a non-empty JSON
-array of strings.
+| Variable | Default | Details |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Required | Secret used for Gemini requests. |
+| `GEMINI_MODEL` | `Gemini 4 Hydrogen` | Gemini model identifier. |
+| `MONGODB_URI` | Required | Secret MongoDB connection string. |
+| `MONGODB_DB` | `word_cooker` | MongoDB database name. |
+| `MONGODB_COLLECTION` | `words_v2` | Target word collection; legacy `words` is not migrated or deleted. |
+| `INPUT_FILE` | `data/words.json` | Falls back to `row-data/words.json` if absent. |
+| `BATCH_SIZE` | `5` | Input words per request; accepted range is 1–50. Use 1 for the slowest/smallest requests. |
+| `REQUEST_DELAY_MS` | `8000` | Minimum delay between requests; must be at least 6000 ms. |
+| `MAX_CONCURRENCY` | `1` | Must remain 1; requests run sequentially. |
+| `MAX_RETRIES` | `4` | Retries after the initial request. Backoff grows exponentially with jitter; Gemini `Retry-After` is honored when present. |
+| `REQUEST_TIMEOUT_MS` | `90000` | Timeout for one Gemini request. |
+| `DAILY_REQUEST_LIMIT` | `1000` | Maximum API attempts per UTC day, including retries. |
+| `DAILY_WORD_LIMIT` | `20000` | Maximum words reserved for requests per UTC day. |
+| `LOCK_LEASE_MS` | `900000` | Lease duration before a stale worker lock can be reclaimed. |
+| `LOCK_HEARTBEAT_MS` | `60000` | Lock heartbeat interval; must be shorter than the lease. |
+
+Values already set in the process environment take precedence over `.env`. Avoid committing `.env` or printing its contents in logs.
 
 ## Install and run
-
-From the project directory:
 
 ```sh
 npm install
 npm start
 ```
 
-The app loads `.env`, creates/validates the unique word-key index, obtains the
-MongoDB run lock, and checks MongoDB for already processed words. It does not
-use a local offset/progress file to decide what to resume.
-
-Run the automated tests with:
+Run tests without contacting Gemini or MongoDB:
 
 ```sh
 npm test
 ```
 
-## MongoDB collections and inspection
+## Runtime log examples
 
-The configured database contains:
+`logs/cooker.log` lines begin with an ISO timestamp. Example output:
 
-- The configured word collection (default `words`): classified word documents.
-- `cooker_runs`: one run document per invocation, with status, timestamps, and
-  recent event details such as quota stops, last key, remaining pending words,
-  retry delay, write counts, and errors.
-- `cooker_daily_usage`: per-UTC-day request and reserved-word counters.
-- `cooker_locks`: the `word-cooker` lease and heartbeat.
+```text
+[2026-12-24T14:00:00.000Z] started: {"date":"2026-12-24","totalInput":1000,"alreadyInMongo":200,"pending":800,"dailyRequests":0,"dailyWords":0}
+[RETRY] Gemini attempt 1/4 failed (code: 503; reason: Gemini HTTP 503: overloaded); retrying in 2000ms at 2026-12-24T14:00:02.500Z
+[OK] Saved to MongoDB: "apple" (status: enriched; total: 201; upserted: 1; modified: 0; matched: 0; at: 2026-12-24T14:00:04.500Z)
+[SKIP] Gemini omitted 1 invalid or non-English input word(s); nothing was stored for them.
+[2026-12-24T14:30:00.000Z] quota_exhausted: {"date":"2026-12-24","lastKey":"example","pendingRemaining":120,"retryAfter":5000,"reason":"Gemini quota exhausted: RESOURCE_EXHAUSTED","dailyRequests":80,"dailyWords":3200}
+```
 
-With `mongosh`, select the configured database and inspect recent runs:
+After MongoDB acknowledges a write, one `[OK]` line is printed per saved word with write counts. Failures print `[FAILED]` with their code and reason; quota-limited words print `[DEFERRED]`. Inspect the rolling local log with:
+
+```sh
+tail -f logs/cooker.log
+grep -E 'retry|word_failed|word_deferred|quota_exhausted|partial_error|interrupted|completed' logs/cooker.log
+```
+
+## MongoDB run inspection
+
+The configured database uses these operational collections in addition to the word collection:
+
+* `cooker_runs`: run status, timestamps, quota/retry/error events and write counts.
+* `cooker_daily_usage`: per-UTC-day request and reserved-word counters.
+* `cooker_locks`: the worker lease and heartbeat.
+
+Example `mongosh` queries:
 
 ```javascript
 db.cooker_runs
   .find(
     {},
-    {
-      status: 1,
-      date: 1,
-      startedAt: 1,
-      finishedAt: 1,
-      lastKey: 1,
-      pendingRemaining: 1,
-      retryAfter: 1,
-      error: 1,
-    }
+    { status: 1, date: 1, startedAt: 1, finishedAt: 1, lastKey: 1, pendingRemaining: 1, retryAfter: 1 }
   )
   .sort({ startedAt: -1 })
   .limit(10);
 
 db.cooker_daily_usage.find().sort({ _id: -1 }).limit(7);
 db.cooker_locks.findOne({ _id: "word-cooker" });
+db.words_v2.findOne();
 ```
 
-`MONGODB_DB` can differ from `word_cooker`; select that database before running
-the inspection commands.
+## Verification checklist
 
-## Recovery and verification checklist
+* \[x\] **429 and next-day resume:** mocked tests confirm retry/clean quota stop, run-log details, no rejected word records, and that a later UTC-day run sends only words still absent from MongoDB.
+* \[x\] **Bad JSON and bisect:** mocked tests retry malformed output, split an oversized batch, and confirm invalid small responses are not written.
+* \[x\] **MongoDB schema and omission:** tests confirm returned words use source spelling, omitted words are not saved, and word documents contain no `key`.
+* \[x\] **SIGTERM and stale lease:** mocked tests confirm shutdown status is flushed and expired locks can be acquired by a later invocation.
+* \[ \] **Live SIGKILL recovery:** on a test database, kill a running worker with `kill -9 <pid>`, wait for `LOCK_LEASE_MS` (15 minutes by default), then restart it. Confirm the stale run becomes `partial_error`, the next run acquires the lock, and MongoDB-confirmed words are skipped.
 
-- [x] **Quota stop and later resume:** automated tests simulate HTTP 429 and
-  `RESOURCE_EXHAUSTED`, confirm the quota event includes date, `lastKey`,
-  `pendingRemaining`, and `retryAfter`, confirm no failed words are written as
-  rejected, then run with a later date and verify only missing MongoDB keys are
-  sent.
-- [x] **Bad/truncated response:** automated tests retry invalid output, bisect a
-  12-word batch into two smaller calls, and confirm a persistently invalid small
-  batch creates no rejected word records.
-- [x] **Graceful shutdown and stale lease:** automated tests confirm signal
-  shutdown records `interrupted` and closes the client, and that an expired
-  lock can be acquired by a later run.
-- [ ] **Live `SIGKILL` check:** on a test database, start the worker, kill its
-  process with `kill -9 <pid>`, wait for `LOCK_LEASE_MS` to expire (15 minutes
-  by default), then start it again. Confirm the old `running` record becomes
-  `partial_error`, the new run acquires the lock, and word records already
-  saved before the kill are skipped. A hard kill cannot write its own final
-  status; recovery happens on the next invocation.
-
-The automated checks use mocked Gemini/MongoDB behavior. They do not prove
-connectivity or permissions for a live Gemini key or MongoDB deployment.
+The tests use mocked API/database behavior; they do not verify connectivity or permissions on a live Gemini key or MongoDB deployment.

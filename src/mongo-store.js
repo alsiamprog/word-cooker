@@ -1,14 +1,38 @@
+import { normalizeKey } from "./word-utils.js";
+
 const LOCK_ID = "word-cooker";
+const WORD_COLLATION = { locale: "en", strength: 2 };
 
-export async function getProcessedKeys(collection) {
-  await collection.createIndex({ key: 1 }, { unique: true });
+export async function getProcessedWords(collection) {
+  await collection.createIndex(
+    { word: 1 },
+    { unique: true, collation: WORD_COLLATION }
+  );
 
-  const keys = new Set();
-  const cursor = collection.find({}, { projection: { key: 1, _id: 0 } });
+  const words = new Set();
+  const cursor = collection.find({}, { projection: { word: 1, _id: 0 } });
   for await (const document of cursor) {
-    if (typeof document.key === "string") keys.add(document.key);
+    if (typeof document.word === "string") {
+      words.add(normalizeKey(document.word));
+    }
   }
-  return keys;
+  return words;
+}
+
+export async function getStoredWords(collection, words) {
+  if (!words.length) return new Set();
+  const documents = await collection
+    .find(
+      { word: { $in: words } },
+      {
+        projection: { word: 1, _id: 0 },
+        collation: WORD_COLLATION,
+      }
+    )
+    .toArray();
+  return new Set(
+    documents.map((document) => normalizeKey(document.word))
+  );
 }
 
 function writeCounts(result = {}) {
@@ -27,10 +51,11 @@ export async function upsertDocs(collection, docs) {
   const now = new Date();
   const operations = docs.map((doc) => ({
     updateOne: {
-      filter: { key: doc.key },
+      filter: { word: doc.word },
+      collation: WORD_COLLATION,
       update: {
-        $set: { ...doc, updatedAt: now },
-        $setOnInsert: { createdAt: now },
+        $set: { metadata: doc.metadata, updatedAt: now },
+        $setOnInsert: { word: doc.word, createdAt: now },
       },
       upsert: true,
     },

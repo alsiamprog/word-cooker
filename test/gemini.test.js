@@ -105,3 +105,36 @@ test("rejects response rows with a schema mismatch", async () => {
     }
   );
 });
+
+test("sends only the JSON words array as user content", async () => {
+  let requestBody;
+  await withMockedFetch(
+    async (_url, options) => {
+      requestBody = JSON.parse(options.body);
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: "STOP",
+              content: { parts: [{ text: '[["apple",["noun"],1,0]]' }] },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    },
+    async () => {
+      await callGeminiCompact(["apple"]);
+    }
+  );
+
+  assert.equal(
+    requestBody.contents[0].parts[0].text,
+    JSON.stringify(["apple"])
+  );
+  assert.ok(requestBody.systemInstruction);
+  assert.equal(
+    Object.keys(requestBody.contents[0].parts[0]).length,
+    1
+  );
+});

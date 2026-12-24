@@ -1,12 +1,16 @@
 import { config } from "./config.js";
 
 class GeminiError extends Error {
-  constructor(message, { kind, retryAfter = null, status = null } = {}) {
+  constructor(
+    message,
+    { kind, retryAfter = null, status = null, code = null } = {}
+  ) {
     super(message);
     this.name = "GeminiError";
     this.kind = kind;
     this.retryAfter = retryAfter;
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -19,7 +23,7 @@ export class QuotaExhaustedError extends GeminiError {
 
 export class InvalidGeminiResponseError extends GeminiError {
   constructor(message) {
-    super(message, { kind: "invalid_response" });
+    super(message, { kind: "invalid_response", code: "INVALID_RESPONSE" });
     this.name = "InvalidGeminiResponseError";
   }
 }
@@ -42,9 +46,7 @@ function retryAfterFrom(response, payload) {
 
   const details = payload?.error?.details;
   const retryInfo = Array.isArray(details)
-    ? details.find(
-        (detail) => detail["@type"]?.endsWith("RetryInfo")
-      )
+    ? details.find((detail) => detail["@type"]?.endsWith("RetryInfo"))
     : null;
   const delay = retryInfo?.retryDelay;
   if (typeof delay === "string" && /^\d+(\.\d+)?s$/.test(delay)) {
@@ -67,9 +69,13 @@ export function validateGeminiRows(rows) {
       !Array.isArray(row[1]) ||
       !row[1].every((partOfSpeech) => typeof partOfSpeech === "string") ||
       typeof row[2] !== "number" ||
-      !Number.isFinite(row[2]) ||
+      !Number.isInteger(row[2]) ||
+      row[2] < 0 ||
+      row[2] > 5 ||
       typeof row[3] !== "number" ||
-      !Number.isFinite(row[3])
+      !Number.isFinite(row[3]) ||
+      row[3] < 0 ||
+      row[3] > 5
     ) {
       throw new InvalidGeminiResponseError(
         "Gemini response contains a row with an invalid schema."
@@ -81,13 +87,15 @@ export function validateGeminiRows(rows) {
 
 export async function callGeminiCompact(words, { signal } = {}) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${config.geminiModel}:generateContent?key=${config.geminiApiKey}`;
-  const prompt = [
-    "Filter and classify English words.",
-    "Return ONLY a JSON array of arrays: [word, posArray, level0to5, profanity0to5].",
-    "Include ONLY valid standard English words (exclude proper nouns, non-English/diacritic loanwords, typos, empty/null).",
-    "No markdown, no explanations.",
-    `Words: ${JSON.stringify(words)}`,
-  ].join("\n");
+  const systemInstruction = [
+    "Classify the supplied words.",
+    "Return only one JSON array, with no markdown or explanation.",
+    "Include only valid English words from the supplied array; omit invalid, non-English, or unrecognized words.",
+    "Do not invent words or alter the spelling of a returned input word.",
+    "Each item must be [word, posArray, difficultyInteger0to5, profanityNumber0to5].",
+    "posArray contains only strings. Difficulty and profanity scores must be between 0 and 5.",
+    "Use 0 for a clean word's profanity score.",
+  ].join(" ");
   const controller = new AbortController();
   const abortFromCaller = () => controller.abort(signal.reason);
   const timeout = setTimeout(
@@ -102,7 +110,8 @@ export async function callGeminiCompact(words, { signal } = {}) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ parts: [{ text: JSON.stringify(words) }] }],
         generationConfig: {
           temperature: 0,
           responseMimeType: "application/json",
@@ -129,22 +138,36 @@ export async function callGeminiCompact(words, { signal } = {}) {
       response.status === 429 ||
       /RESOURCE_EXHAUSTED/i.test(errorText)
     ) {
-      throw new QuotaExhaustedError("Gemini quota exhausted.", {
-        retryAfter: retryAfterFrom(response, payload),
-        status: response.status,
-      });
+      const reason =
+        payload?.error?.message ||
+        payload?.error?.status ||
+        responseText.trim();
+      throw new QuotaExhaustedError(
+        reason ? `Gemini quota exhausted: ${reason}` : "Gemini quota exhausted.",
+        {
+          retryAfter: retryAfterFrom(response, payload),
+          status: response.status,
+          code: response.status || "RESOURCE_EXHAUSTED",
+        }
+      );
     }
 
     if ([500, 502, 503, 504].includes(response.status)) {
+      const reason = payload?.error?.message || responseText || response.statusText;
       throw new TransientGeminiError(
-        `Gemini HTTP ${response.status}: ${responseText.slice(0, 1000)}`,
-        { status: response.status }
+        `Gemini HTTP ${response.status}: ${reason}`,
+        { status: response.status, code: response.status }
       );
     }
     if (!response.ok) {
+      const reason = payload?.error?.message || responseText || response.statusText;
       throw new GeminiError(
-        `Gemini HTTP ${response.status}: ${responseText.slice(0, 1000)}`,
-        { kind: "permanent", status: response.status }
+        `Gemini HTTP ${response.status}: ${reason}`,
+        {
+          kind: "permanent",
+          status: response.status,
+          code: response.status,
+        }
       );
     }
 
@@ -192,7 +215,15 @@ export async function callGeminiCompact(words, { signal } = {}) {
         "UND_ERR_SOCKET",
       ].includes(code)
     ) {
-      throw new TransientGeminiError(error.message || "Gemini network failure.");
+      const failureCode = signal?.aborted
+        ? code ?? "ABORTED"
+        : controller.signal.aborted
+          ? "REQUEST_TIMEOUT"
+          : code ?? error.name;
+      throw new TransientGeminiError(
+        error.message || "Gemini network failure.",
+        { code: failureCode }
+      );
     }
     throw error;
   } finally {

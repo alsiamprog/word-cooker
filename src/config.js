@@ -13,10 +13,11 @@ export const config = {
   geminiModel: process.env.GEMINI_MODEL || "gemini-2.5-flash",
   mongoUri: process.env.MONGODB_URI,
   mongoDb: process.env.MONGODB_DB || "word_cooker",
-  mongoCollection: process.env.MONGODB_COLLECTION || "words",
-  batchSize: envNumber("BATCH_SIZE", 40),
-  batchDelayMs: envNumber("BATCH_DELAY_MS", 2000),
-  maxRetries: envNumber("MAX_RETRIES", 3),
+  mongoCollection: process.env.MONGODB_COLLECTION || "words_v2",
+  batchSize: envNumber("BATCH_SIZE", 5),
+  requestDelayMs: envNumber("REQUEST_DELAY_MS", 8000),
+  maxConcurrency: envNumber("MAX_CONCURRENCY", 1),
+  maxRetries: envNumber("MAX_RETRIES", 4),
   requestTimeoutMs: envNumber("REQUEST_TIMEOUT_MS", 90000),
   dailyRequestLimit: envNumber("DAILY_REQUEST_LIMIT", 1000),
   dailyWordLimit: envNumber("DAILY_WORD_LIMIT", 20000),
@@ -28,8 +29,14 @@ export const config = {
 };
 
 if (config.batchSize === 0) throw new Error("BATCH_SIZE must be greater than 0.");
-if (config.batchSize >= 300) {
-  throw new Error("BATCH_SIZE must be less than 300.");
+if (config.batchSize > 50) {
+  throw new Error("BATCH_SIZE must be 50 or fewer for safe Gemini requests.");
+}
+if (config.maxConcurrency !== 1) {
+  throw new Error("MAX_CONCURRENCY must be 1; Gemini requests run sequentially.");
+}
+if (config.requestDelayMs < 6000) {
+  throw new Error("REQUEST_DELAY_MS must be at least 6000 for safe pacing.");
 }
 if (config.requestTimeoutMs === 0) {
   throw new Error("REQUEST_TIMEOUT_MS must be greater than 0.");

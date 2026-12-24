@@ -2,31 +2,20 @@ export function normalizeKey(word) {
   return String(word ?? "").trim().toLowerCase();
 }
 
-function clampScore(value, fallback = 0) {
+function clampScore(value, integer) {
   const number = Number(value);
-  if (!Number.isFinite(number)) return fallback;
-  return Math.max(0, Math.min(5, Math.round(number)));
+  if (!Number.isFinite(number)) return 0;
+  const bounded = Math.max(0, Math.min(5, number));
+  return integer ? Math.round(bounded) : bounded;
 }
 
-export function buildDoc(word, { valid_en, pos, level, profanity_score }) {
-  const cleanWord = String(word).trim();
-
+export function buildDoc(word, { pos, level, profanityScore }) {
   return {
-    key: normalizeKey(cleanWord),
-    word: {
-      en: cleanWord,
-      bn: "",
-      hi: "",
-      zh: "",
-      th: "",
-      ne: "",
-      ur: "",
-    },
-    meta: {
-      valid_en: Boolean(valid_en),
-      pos: Array.isArray(pos) && pos.length ? pos.map(String) : ["unknown"],
-      level: valid_en ? clampScore(level, 1) : 0,
-      profanity_score: valid_en ? clampScore(profanity_score, 0) : 0,
+    word: String(word).trim(),
+    metadata: {
+      pos: Array.isArray(pos) ? pos.map(String) : [],
+      level: clampScore(level, true),
+      profanityScore: clampScore(profanityScore, false),
     },
     updatedAt: new Date(),
   };
